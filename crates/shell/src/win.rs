@@ -152,6 +152,8 @@ thread_local! {
 pub const WAKE: u32 = WM_APP + 1;
 /// Callback of the reserved strips.
 pub const STRIP: u32 = WM_APP + 2;
+/// Re-register the shell hook on its own thread after Explorer restarts.
+const REHOOK: u32 = WM_APP + 3;
 
 fn queue(q: &mut VecDeque<Ev>, e: Ev) {
     match (&e, q.back_mut()) {
@@ -384,6 +386,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             // ABN_FULLSCREENAPP (2) and friends: look at the windows again.
             STRIP if w.0 == 1 => push(Ev::Strip),
             STRIP => push(Ev::Shell(4, 0)),
+            REHOOK => {
+                let _ = DeregisterShellHookWindow(h);
+                let _ = RegisterShellHookWindow(h);
+            }
             _ if m == shell && shell != 0 => push(Ev::Shell(w.0 as u32, l.0)),
             _ if m == explorer && explorer != 0 => push(Ev::Explorer),
             _ if m == call && call != 0 => push(Ev::Call(if w.0 == Call::Quit as usize { Call::Quit } else { Call::Show })),
@@ -435,13 +441,19 @@ fn answer(q: &mut MinRect) -> bool {
     icon.map(|i| q.rect = i.1).is_some()
 }
 
-/// The window that `listener` posts to.
+/// The window that `listener` posts to, and the window holding the shell hook.
 static HEARS: AtomicIsize = AtomicIsize::new(0);
+static HOOK: AtomicIsize = AtomicIsize::new(0);
 /// Windows asks where a window goes and waits for the answer, but not for long, and our own thread may be waiting for the next
 /// frame just then. So the shell hook has a thread of its own, which answers that and passes everything else on.
 unsafe extern "system" fn listener(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         if m == WM_CLOSE {
+            return LRESULT(0);
+        }
+        if m == REHOOK {
+            let _ = DeregisterShellHookWindow(h);
+            let _ = RegisterShellHookWindow(h);
             return LRESULT(0);
         }
         if m != IDS.get()[0] || m == 0 {
@@ -461,11 +473,11 @@ unsafe extern "system" fn listener(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
         LRESULT((ours && answer(&mut *q)) as isize)
     }
 }
-/// Hear about windows on a thread of its own. Says whether that works.
-fn listen(host: isize) -> bool {
+/// Hear about windows on a thread of its own. Returns the hook window handle if that works.
+fn listen(host: isize) -> Option<isize> {
     HEARS.store(host, Ordering::Relaxed);
     let ids = IDS.get();
-    let (ready, wait) = std::sync::mpsc::sync_channel(0);
+    let (ready, wait) = std::sync::mpsc::sync_channel::<isize>(0);
     smooth_platform::util::thread("shell hook", move || unsafe {
         IDS.set(ids);
         let Ok(hi) = GetModuleHandleW(None) else { return };
@@ -475,15 +487,29 @@ fn listen(host: isize) -> bool {
         let Ok(h) = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, name, None, WS_POPUP, 0, 0, 0, 0, None, None, Some(hi.into()), None) else { return };
         // See `host`.
         let _ = ChangeWindowMessageFilterEx(h, ids[0], MSGFLT_ALLOW, None);
-        if RegisterShellHookWindow(h).as_bool() && ready.send(()).is_ok() {
-            let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-                DispatchMessageW(&msg);
+        if RegisterShellHookWindow(h).as_bool() {
+            if ready.send(id(h)).is_ok() {
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                    DispatchMessageW(&msg);
+                }
+                let _ = HOOK.compare_exchange(id(h), 0, Ordering::AcqRel, Ordering::Relaxed);
             }
+            let _ = DeregisterShellHookWindow(h);
         }
         let _ = DestroyWindow(h);
     });
-    wait.recv_timeout(std::time::Duration::from_secs(2)).is_ok()
+    wait.recv_timeout(std::time::Duration::from_secs(2)).ok()
+}
+
+/// Re-register the shell hook after Explorer restarts.
+pub fn rehook() {
+    let h = HOOK.load(Ordering::Acquire);
+    if h != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(hwnd(h)), REHOOK, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 /// The window that hears about the system. Never shown.
@@ -491,9 +517,11 @@ pub fn host() -> Result<isize> {
     unsafe {
         let hi = GetModuleHandleW(None)?;
         let h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, HOST, &home(), WS_POPUP, 0, 0, 0, 0, None, None, Some(hi.into()), None)?;
-        if !listen(id(h)) {
+        let hook = listen(id(h)).unwrap_or_else(|| {
             let _ = RegisterShellHookWindow(h);
-        }
+            id(h)
+        });
+        HOOK.store(hook, Ordering::Release);
         for what in [GUID_CONSOLE_DISPLAY_STATE, GUID_ACTIVE_POWERSCHEME, GUID_DEVICE_POWER_POLICY_VIDEO_BRIGHTNESS, GUID_POWER_SAVING_STATUS, ENERGY_SAVER] {
             let _ = RegisterPowerSettingNotification(h.into(), &what, DEVICE_NOTIFY_WINDOW_HANDLE);
         }
@@ -590,6 +618,7 @@ pub fn below(h: isize, other: isize) {
     }
 }
 pub fn destroy(h: isize) {
+    let _ = HOOK.compare_exchange(h, 0, Ordering::AcqRel, Ordering::Relaxed);
     unsafe {
         let _ = DestroyWindow(hwnd(h));
     }

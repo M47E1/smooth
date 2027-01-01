@@ -897,6 +897,11 @@ thread_local! {
     static SHOWN: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
+/// Top-level window that could appear on the taskbar, shown without a shell-hook event.
+fn shown_app_window(h: HWND) -> bool {
+    h == unsafe { GetAncestor(h, GA_ROOT) } && on_taskbar(h, || false).is_some()
+}
+
 /// Watch for what the shell hook does not report. Runs on its own thread; costs nothing while nothing happens.
 pub fn watch(post: Post<Change>) {
     unsafe extern "system" fn hook(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, child: i32, _: u32, _: u32) {
@@ -923,6 +928,7 @@ pub fn watch(post: Post<Change>) {
                 match class(h).as_str() {
                     "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" => {}
                     ISLAND if is_bubble(h) => return tell(Change::Bubble(id(h))),
+                    _ if shown_app_window(h) => return tell(Change::List),
                     _ => return,
                 }
                 // Explorer may show it as often as we hide it. Whoever hears of it looks again a little later.
@@ -1178,5 +1184,21 @@ mod tests {
         assert!(!is_shell_overlay("CabinetWClass", r"C:\Windows\explorer.exe"));
         assert!(!is_shell_overlay("Chrome_WidgetWin_1", r"C:\Program Files\Google\Chrome\Application\chrome.exe"));
         assert!(!is_shell_overlay("GLFW30", r"C:\Program Files\Java\bin\javaw.exe"));
+    }
+    #[test]
+    fn shown_app_window_matches_only_visible_top_level_taskbar_windows() {
+        unsafe {
+            let top = CreateWindowExW(WS_EX_APPWINDOW | WS_EX_NOACTIVATE, w!("STATIC"), w!("app"), WS_POPUP | WS_VISIBLE, -9000, -9000, 10, 10, None, None, None, None).unwrap();
+            let hidden = CreateWindowExW(WS_EX_APPWINDOW | WS_EX_NOACTIVATE, w!("STATIC"), w!("hidden"), WS_POPUP, -9000, -9000, 10, 10, None, None, None, None).unwrap();
+            let tool = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("STATIC"), w!("tool"), WS_POPUP | WS_VISIBLE, -9000, -9000, 10, 10, None, None, None, None).unwrap();
+            let child = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("child"), WS_CHILD | WS_VISIBLE, 0, 0, 5, 5, Some(top), None, None, None).unwrap();
+            assert!(shown_app_window(top));
+            assert!(!shown_app_window(hidden));
+            assert!(!shown_app_window(tool));
+            assert!(!shown_app_window(child));
+            for w in [child, tool, hidden, top] {
+                let _ = DestroyWindow(w);
+            }
+        }
     }
 }

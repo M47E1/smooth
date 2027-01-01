@@ -67,6 +67,8 @@ pub enum Tick {
     /// The pause was more than the gap between two songs.
     Song,
     Windows,
+    /// Try again to load pictures that failed.
+    Icons,
     /// Is anything covering a screen?
     Look,
     Cover,
@@ -282,6 +284,7 @@ pub struct App {
     pub unsaved: Unsaved,
     writer: store::Writer,
     lister: wins::Lister,
+    icon_retries: smooth_core::icons::Retries,
     walls: HashMap<isize, Rc<Bitmap>>,
     /// How full each limit was at the last look: account, limit, length.
     used_up: HashMap<(String, String, i64), f32>,
@@ -493,6 +496,7 @@ impl App {
             unsaved: Unsaved::default(),
             writer,
             lister: wins::Lister::default(),
+            icon_retries: Default::default(),
             walls: HashMap::new(),
             used_up: HashMap::new(),
             sources: vec![],
@@ -773,9 +777,20 @@ impl App {
         for k in wanted {
             // Remember that it is on its way, or it would be asked for with every repaint.
             if self.st.icons.borrow_mut().insert(k.clone(), None).is_none() {
-                let window = self.st.tasks.iter().find(|t| t.id == k).and_then(|t| t.windows.first().copied());
+                let window = self.icon_window(&k);
                 self.to.loader.load(k, window);
             }
+        }
+    }
+
+    fn icon_window(&self, key: &str) -> Option<isize> {
+        icon_window_for(&self.st.tasks, key, |id| self.st.profile(id).filter(|p| p.icon.is_empty()).map(|p| p.app.as_str()))
+    }
+
+    fn schedule_icon_retry(&mut self) {
+        self.cancel(Tick::Icons);
+        if let Some(when) = self.icon_retries.next_due() {
+            self.at(Tick::Icons, when);
         }
     }
 
@@ -985,6 +1000,17 @@ impl App {
             Tick::Windows => {
                 self.windows();
                 self.look_around();
+            }
+            Tick::Icons => {
+                if !self.visible {
+                    return;
+                }
+                let due = due_icon_reloads(&self.st.icons.borrow(), &mut self.icon_retries, Instant::now());
+                for k in due {
+                    let window = self.icon_window(&k);
+                    self.to.loader.load(k, window);
+                }
+                self.schedule_icon_retry();
             }
             Tick::Passing => {
                 if let Some(p) = self.passing.take() {
@@ -1261,6 +1287,7 @@ impl App {
                 if on {
                     self.after(Tick::Display, 1500);
                     self.after(Tick::Look, 0);
+                    self.schedule_icon_retry();
                     if self.st.cfg.alerts.any_agents() {
                         self.after(Tick::Agents, 0);
                     }
@@ -1300,6 +1327,7 @@ impl App {
                 let now = taskbar::main_bar();
                 if now != 0 && std::mem::replace(&mut self.explorer, now) != now {
                     smooth_platform::indicator::wake();
+                    win::rehook();
                     // A new taskbar knows nothing about the old one, nor about our strips.
                     if !self.run.trial {
                         taskbar::cover_again();
@@ -1308,6 +1336,7 @@ impl App {
                         s.forget_strip();
                     }
                     self.reserve();
+                    self.after(Tick::Windows, 40);
                 }
                 self.after(Tick::Cover, 1500);
             }
@@ -1683,7 +1712,10 @@ impl App {
                 self.tray_foreground(false);
                 self.replace_start();
                 self.look_at_keyboard();
-                if self.game {
+                let front = wins::root_owner(wins::foreground());
+                let known = self.st.owner.contains_key(&front);
+                let ours = front == 0 || self.screens.iter().any(|s| s.input == front);
+                if smooth_core::tasks::refresh_on_foreground(self.game, known, ours, !known && !ours && wins::stays(front)) {
                     self.after(Tick::Windows, 40);
                 }
             }
@@ -1741,12 +1773,11 @@ impl App {
             Msg::NotOpened(name) => self.say(tr("That did not work"), &name),
             Msg::Dropped(all, after) => self.pin_dropped(&all, after.as_deref()),
             Msg::Icon(k, p) => {
-                // Whatever is still in use will be asked for again.
-                if st.icons.borrow().len() > 500 {
-                    st.icons.borrow_mut().retain(|k, _| k.starts_with("tray:"));
+                let picture = p.map(|p| Bitmap::new(p.w, p.h, p.bgra));
+                if apply_icon(&mut st.icons.borrow_mut(), &mut self.icon_retries, k, picture, Instant::now()) {
+                    self.dirty |= topic::ICONS;
                 }
-                st.icons.borrow_mut().insert(k, p.map(|p| Bitmap::new(p.w, p.h, p.bgra)));
-                self.dirty |= topic::ICONS;
+                self.schedule_icon_retry();
             }
             Msg::StartPins(v) => {
                 let v = v.unwrap_or_default();
@@ -1776,11 +1807,13 @@ impl App {
                 let other: Vec<String> = gone.chain(new).map(|a| a.id.clone()).collect();
                 if !other.is_empty() {
                     st.icons.borrow_mut().retain(|k, _| !other.contains(k));
+                    self.icon_retries.retain(|k| !other.iter().any(|o| o == k));
                     self.dirty |= topic::ICONS;
                 }
                 st.apps = v;
                 self.mend_pins();
                 self.windows();
+                self.schedule_icon_retry();
                 self.refresh_search();
                 self.dirty |= topic::APPS | topic::SEARCH;
             }
@@ -1793,6 +1826,7 @@ impl App {
             Msg::Uninstalled(id, name, Ok(())) => {
                 st.apps.retain(|a| a.id != id);
                 st.icons.borrow_mut().remove(&id);
+                self.icon_retries.forget(&id);
                 let bar = st.pins().contains(&id).then(|| st.pins().to_vec());
                 if st.cfg.bar.start_pins.as_ref().is_some_and(|v| v.contains(&id)) || bar.is_some() {
                     self.set(|c| {
@@ -1806,6 +1840,7 @@ impl App {
                     });
                 }
                 self.windows();
+                self.schedule_icon_retry();
                 self.refresh_search();
                 self.dirty |= topic::APPS | topic::SEARCH | topic::ICONS;
                 // Its shortcut may go a moment later, so rescan once it has settled.
@@ -2015,6 +2050,8 @@ impl App {
         let dark = self.st.pal.dark;
         if (crate::icons::LIGHT.swap(!dark, Relaxed) == dark) | (crate::icons::ROUND.swap(round, Relaxed) != round) {
             self.st.icons.borrow_mut().retain(|k, _| k.starts_with("tray:"));
+            self.icon_retries.clear();
+            self.cancel(Tick::Icons);
         }
         self.tray_pictures();
     }
@@ -2077,6 +2114,8 @@ impl App {
         let px = if self.screens.iter().any(|s| s.scale > 1.55) { 96 } else { 64 };
         if crate::icons::SIZE.swap(px, Relaxed) != px {
             self.st.icons.borrow_mut().retain(|k, _| k.starts_with("tray:"));
+            self.icon_retries.clear();
+            self.cancel(Tick::Icons);
         }
         self.restyle();
         // Both take a while to answer, and the panel that shows them should open complete.
@@ -2419,9 +2458,17 @@ impl App {
             let lately = st.closed.iter().map(String::as_str).chain(st.screen.lately()).filter(known);
             tasks.extend(smooth_core::tasks::recent(&tasks, lately, st.cfg.bar.recent.into()));
         }
-        for t in smooth_core::tasks::opened(&st.tasks, &tasks).filter(|t| t.id.contains(":\\") && st.icons.borrow().contains_key(&t.id)) {
-            // Its picture was looked for while there was no window to ask.
-            self.to.loader.load(t.id.clone(), t.windows.first().copied());
+        let mut retried = false;
+        for t in smooth_core::tasks::opened(&st.tasks, &tasks) {
+            let key = st.profile(&t.id).map_or(t.id.as_str(), |p| if p.icon.is_empty() { &p.app } else { &p.icon }).to_string();
+            let failed = matches!(st.icons.borrow().get(&key), Some(None));
+            let direct = key.contains(":\\") && st.icons.borrow().contains_key(&key);
+            if failed || direct {
+                // Its picture was looked for while there was no window to ask, or its earlier load failed.
+                self.icon_retries.forget(&key);
+                retried = true;
+                self.to.loader.load(key, t.windows.first().copied());
+            }
         }
         if tasks != st.tasks || list != st.wins {
             self.dirty |= topic::APPS;
@@ -2437,6 +2484,9 @@ impl App {
         let new: Vec<isize> = list.iter().rev().map(|w| w.hwnd).filter(|h| !st.opened.contains(h)).collect();
         st.opened.extend(new);
         (st.wins, st.owner, st.tasks) = (list, owner, tasks);
+        if retried {
+            self.schedule_icon_retry();
+        }
         self.recent.retain(|h| wins::exists(*h));
         for h in self.switch_all.clone() {
             if !self.st.wins.iter().any(|w| w.hwnd == h) {
@@ -3765,6 +3815,53 @@ fn active_levels(listening: bool, playing: bool, incoming: [f32; os::audio::BAND
     (listening && playing).then_some(incoming)
 }
 
+/// Find a live window handle for an icon key, skipping earlier matching tasks that currently have no windows.
+fn icon_window_for<'a>(tasks: &[smooth_core::tasks::Task], key: &str, mut base_app: impl FnMut(&str) -> Option<&'a str>) -> Option<isize> {
+    tasks.iter().filter(|t| t.id == key || base_app(&t.id) == Some(key)).find_map(|t| t.windows.first().copied())
+}
+
+/// Keys whose retry is due and whose cache slot is still pending (`Some(None)`).
+/// Entries that already loaded or were evicted are dropped from the retry tracker.
+fn due_icon_reloads(icons: &HashMap<String, Option<Rc<Bitmap>>>, retries: &mut smooth_core::icons::Retries, now: Instant) -> Vec<String> {
+    let mut due = vec![];
+    for k in retries.take_due(now) {
+        if matches!(icons.get(&k), Some(None)) {
+            due.push(k);
+        } else {
+            retries.forget(&k);
+        }
+    }
+    due
+}
+
+/// Apply a completed icon load without clobbering an existing picture or poisoning an evicted slot.
+/// Returns `true` when the cache gained a picture and views need repainting.
+fn apply_icon(icons: &mut HashMap<String, Option<Rc<Bitmap>>>, retries: &mut smooth_core::icons::Retries, key: String, picture: Option<Rc<Bitmap>>, now: Instant) -> bool {
+    match picture {
+        Some(bmp) => {
+            // Whatever is still in use will be asked for again.
+            if icons.len() > 500 {
+                icons.retain(|k, _| k.starts_with("tray:"));
+                retries.clear();
+            }
+            retries.forget(&key);
+            icons.insert(key, Some(bmp));
+            true
+        }
+        None => {
+            match icons.get(&key) {
+                Some(None) => {
+                    retries.failed(&key, now);
+                }
+                Some(Some(_)) | None => {
+                    retries.forget(&key);
+                }
+            }
+            false
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3863,5 +3960,74 @@ mod tests {
         assert!(!power_source_changed(base, Some(bat(80, true, false, false, Some(240)))));
         assert!(!power_source_changed(base, Some(bat(81, true, false, false, None))));
         assert!(!power_source_changed(None, None));
+    }
+
+    #[test]
+    fn failed_icon_load_schedules_retry_and_preserves_existing_pictures() {
+        let mut icons: HashMap<String, Option<Rc<Bitmap>>> = HashMap::new();
+        let mut retries = smooth_core::icons::Retries::default();
+        let t0 = Instant::now();
+        let at = |secs| t0 + Duration::from_secs(secs);
+
+        // Pending load fails -> stays None in cache to avoid repaint spam, schedules bounded retry, no repaint needed.
+        icons.insert("QQ".into(), None);
+        assert!(!apply_icon(&mut icons, &mut retries, "QQ".into(), None, t0));
+        assert!(matches!(icons.get("QQ"), Some(None)));
+        assert_eq!(retries.next_due(), Some(at(2)));
+
+        // Retry succeeds -> bitmap cached, retry cleared, repaint requested.
+        let bmp = Bitmap::new(1, 1, vec![1, 2, 3, 255]);
+        assert!(apply_icon(&mut icons, &mut retries, "QQ".into(), Some(bmp.clone()), at(2)));
+        assert!(icons.get("QQ").and_then(|v| v.as_ref()).is_some_and(|b| Rc::ptr_eq(b, &bmp)));
+        assert_eq!(retries.next_due(), None);
+
+        // A later failed reload (e.g. hung window on reopen) must not overwrite a valid cached bitmap.
+        assert!(!apply_icon(&mut icons, &mut retries, "QQ".into(), None, at(10)));
+        assert!(icons.get("QQ").and_then(|v| v.as_ref()).is_some_and(|b| Rc::ptr_eq(b, &bmp)));
+        assert_eq!(retries.next_due(), None);
+
+        // A stale failure arriving after cache eviction must not poison the cleared cache.
+        assert!(!apply_icon(&mut icons, &mut retries, "Evicted".into(), None, at(10)));
+        assert!(!icons.contains_key("Evicted"));
+        assert_eq!(retries.next_due(), None);
+    }
+
+    #[test]
+    fn non_task_icon_retries_are_bounded_without_resetting_attempts() {
+        let mut icons: HashMap<String, Option<Rc<Bitmap>>> = HashMap::new();
+        let mut retries = smooth_core::icons::Retries::default();
+        let t0 = Instant::now();
+        let at = |secs| t0 + Duration::from_secs(secs);
+
+        // A Pill/Toast/Media key not in `st.tasks` must still run through bounded backoff and stop permanently.
+        icons.insert("face:toast.png".into(), None);
+        assert!(!apply_icon(&mut icons, &mut retries, "face:toast.png".into(), None, t0));
+
+        for due_sec in [2, 7, 22, 67] {
+            assert_eq!(retries.next_due(), Some(at(due_sec)));
+            assert_eq!(due_icon_reloads(&icons, &mut retries, at(due_sec)), vec!["face:toast.png"]);
+            assert!(matches!(icons.get("face:toast.png"), Some(None)), "cache marker stays so repaints do not re-trigger");
+            assert!(!apply_icon(&mut icons, &mut retries, "face:toast.png".into(), None, at(due_sec)));
+        }
+
+        // After 4 retries, no further timer is scheduled and the entry stays cached as None (no infinite loop).
+        assert_eq!(retries.next_due(), None);
+        assert!(due_icon_reloads(&icons, &mut retries, at(1000)).is_empty());
+        assert!(matches!(icons.get("face:toast.png"), Some(None)));
+    }
+
+    #[test]
+    fn icon_window_skips_empty_matching_tasks_to_find_live_window() {
+        let task = |id: &str, windows: &[isize]| smooth_core::tasks::Task { id: id.into(), windows: windows.to_vec(), pinned: windows.is_empty() };
+        let tasks = [task("Chrome", &[]), task("Chrome.Profile2", &[]), task("Chrome.Profile3", &[42]), task("Chrome.Profile4", &[99])];
+        let base = |id: &str| match id {
+            "Chrome.Profile2" | "Chrome.Profile3" => Some("Chrome"),
+            _ => None,
+        };
+        assert_eq!(icon_window_for(&tasks, "Chrome", base), Some(42));
+        assert_eq!(icon_window_for(&tasks[..2], "Chrome", base), None);
+
+        let same_id = [task("App", &[]), task("App", &[77])];
+        assert_eq!(icon_window_for(&same_id, "App", |_| None), Some(77));
     }
 }

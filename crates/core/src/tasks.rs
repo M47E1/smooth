@@ -3,6 +3,12 @@
 /// The app that is also the desktop.
 pub const EXPLORER: &str = "Microsoft.Windows.Explorer";
 
+/// Whether a foreground change should schedule a window-list refresh: either in game mode,
+/// or when a top-level app window took focus that is missing from the current list.
+pub fn refresh_on_foreground(game: bool, known: bool, ours: bool, stays: bool) -> bool {
+    game || !known && !ours && stays
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Task {
     pub id: String,
@@ -775,5 +781,13 @@ mod tests {
         assert_eq!(match_app("", r"C:\L\Discord\app-1.0\Tool.exe", &apps), None);
         assert_eq!(match_app("Unknown", r"C:\L\tool.exe", &apps), None);
         assert_eq!(match_app("", "", &[("a", "")]), None);
+    }
+    #[test]
+    fn unknown_foreground_app_window_triggers_refresh() {
+        assert!(refresh_on_foreground(true, true, false, false), "game mode keeps refreshing");
+        assert!(refresh_on_foreground(false, false, false, true), "missing app window restored to foreground");
+        assert!(!refresh_on_foreground(false, true, false, true), "already known");
+        assert!(!refresh_on_foreground(false, false, true, true), "our own window");
+        assert!(!refresh_on_foreground(false, false, false, false), "desktop, popup, or non-taskbar window");
     }
 }
